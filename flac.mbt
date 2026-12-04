@@ -175,9 +175,42 @@ fn hex_string(bytes : Bytes) -> String {
 }
 
 ///|
-/// 若 STREAMINFO 写了 MD5（非全零）则校验：交织小端、每样本符号扩展到
-/// ceil(bps/8) 字节后紧凑打包（RFC 9639 §8.4，含 4/12/20 位等非 8 倍数
-/// 位深；8/16/24/32 位的打包方式此前已与 ffmpeg 写入值交叉验证）。
+/// 计算解码 PCM 的 STREAMINFO MD5：交织小端、每样本符号扩展到
+/// ceil(bps/8) 字节（RFC 9639 §8.2，含 4/12/20 位等非 8 倍数位深）。
+fn compute_md5(info : StreamInfo, channels : Array[Array[Int32]]) -> Bytes {
+  let bps = info.bits_per_sample
+  let nbytes = (bps + 7) / 8
+  let nch = channels.length()
+  let ctx = @crypto.MD5::new()
+  let buf = @buffer.Buffer()
+  if nch > 0 {
+    let frames = channels[0].length()
+    for f in 0..<frames {
+      for c in 0..<nch {
+        let v = channels[c][f]
+        for i in 0..<nbytes {
+          buf.write_byte(((v >> (8 * i)) & 0xFF).to_byte())
+        }
+      }
+      if buf.length() >= 65536 {
+        ctx.update(buf.to_bytes())
+        buf.reset()
+      }
+    }
+  }
+  if buf.length() > 0 {
+    ctx.update(buf.to_bytes())
+  }
+  let fa = ctx.finalize()
+  let dbuf = @buffer.Buffer()
+  for i in 0..<fa.length() {
+    dbuf.write_byte(fa[i])
+  }
+  dbuf.to_bytes()
+}
+
+///|
+/// 若 STREAMINFO 写了 MD5（非全零）则校验解码 PCM 的 MD5。
 fn verify_md5(
   info : StreamInfo,
   channels : Array[Array[Int32]],
@@ -191,46 +224,43 @@ fn verify_md5(
   if !has_md5 {
     return
   }
-  let bps = info.bits_per_sample
-  if bps > 32 {
+  if info.bits_per_sample > 32 {
     return
   }
-  // RFC 9639 §8.4：位深非整数字节时，每个样本符号扩展到下一个完整
-  // 字节数（ceil(bps/8)），小端存储、跨声道交织。Int32 的补码表示
-  // 已天然完成符号扩展，取低 nbytes 字节即可——8/16/24/32 位时
-  // ceil(bps/8)==bps/8，与既有验证过的行为完全一致。
-  let nbytes = (bps + 7) / 8
-  let nch = channels.length()
-  if nch == 0 {
-    return
-  }
-  let frames = channels[0].length()
-  let ctx = @crypto.MD5::new()
-  let buf = @buffer.Buffer()
-  for f in 0..<frames {
-    for c in 0..<nch {
-      let v = channels[c][f]
-      for i in 0..<nbytes {
-        buf.write_byte(((v >> (8 * i)) & 0xFF).to_byte())
-      }
-    }
-    if buf.length() >= 65536 {
-      ctx.update(buf.to_bytes())
-      buf.reset()
-    }
-  }
-  if buf.length() > 0 {
-    ctx.update(buf.to_bytes())
-  }
-  let fa = ctx.finalize()
-  let dbuf = @buffer.Buffer()
-  for i in 0..<fa.length() {
-    dbuf.write_byte(fa[i])
-  }
-  let digest = dbuf.to_bytes()
+  let digest = compute_md5(info, channels)
   if !digest.equal(info.md5) {
     raise Md5Mismatch(expected=hex_string(info.md5), actual=hex_string(digest))
   }
+}
+
+///|
+/// 重算并写回 STREAMINFO 的 MD5（RFC 9639 §8.2），音频与其它元数据字节
+/// 原样保留。用于修复"音频可解码但 MD5 记录损坏/缺失"的归档文件。
+///
+/// STREAMINFO 必须是首块（规范要求），其载荷固定从文件偏移 8 开始，
+/// MD5 位于载荷 18..34。
+pub fn repair_md5(data : Bytes) -> Bytes raise FlacError {
+  let meta = parse_metadata(data)
+  require_range(data, 4, 4)
+  if (data.unsafe_get(4).to_int() & 0x7F) != 0 {
+    raise BadMetadata(reason="STREAMINFO 不是首块，无法原位修复 MD5")
+  }
+  let file = decode_impl(data, false)
+  let digest = compute_md5(meta.stream_info, file.channels)
+  let md5_off = 8 + 18
+  require_range(data, md5_off, 16)
+  let out = @buffer.Buffer()
+  let mut i = 0
+  while i < data.length() {
+    if i == md5_off {
+      out.write_bytes(digest)
+      i += 16
+    } else {
+      out.write_byte(data.unsafe_get(i))
+      i += 1
+    }
+  }
+  out.to_bytes()
 }
 
 ///|
@@ -241,7 +271,7 @@ fn verify_md5(
 /// - `STREAMINFO.total_samples` 非 0 时以此为准截断输出，且帧数不足会报
 ///   Truncated 而不是静默少样本；
 /// - STREAMINFO 记录了 MD5 时校验解码 PCM 的 MD5（4–32 位全支持）。
-pub fn decode(data : Bytes) -> FlacFile raise FlacError {
+fn decode_impl(data : Bytes, verify : Bool) -> FlacFile raise FlacError {
   let meta = parse_metadata(data)
   let info = meta.stream_info
   let br = BitReader::new(data)
@@ -284,6 +314,14 @@ pub fn decode(data : Bytes) -> FlacFile raise FlacError {
       actual=decoded.to_int(),
     )
   }
-  verify_md5(info, out)
+  if verify {
+    verify_md5(info, out)
+  }
   { info, channels: out, }
+}
+
+///|
+/// 解码整条 FLAC 流（校验 STREAMINFO MD5，不符报 Md5Mismatch）。
+pub fn decode(data : Bytes) -> FlacFile raise FlacError {
+  decode_impl(data, true)
 }

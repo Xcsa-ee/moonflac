@@ -1,38 +1,51 @@
-// subframe_negshift_wbtest.mbt
+// subframe_shift_wbtest.mbt
 //
-// RFC 9639 Table 22：Prediction right shift 是 s(5)，范围 -16..15。
-// 字段值 >= 16 表示负数（预测左移）。构造负 shift 的 LPC 子帧验证
-// 解码正确性——错误实现（按无符号右移）会得到完全不同的样本。
+// RFC 9639 B.4：LPC 预测右移 MUST NOT 为负；合法范围 0..15（s(5) 的最高位
+// 必须为 0）。负值（字段 16..31）属非法码流，必须报 BadSubframe。
 
 ///|
-test "LPC 预测右移 -1（左移 1 位）" {
-  // order=1, 系数 [2], shift 字段 31 → 规范值 -1
-  // pred(x[i]) = (2 * x[i-1]) << 1 = 4 * x[i-1]，残差全 0
-  let sig = [100, 400, 1600, 6400]
-  let xs = tb_decode_subframe(tb_sub_lpc(sig, 16, 1, 3, [2], 31), 4, 16)
-  for i in 0..<4 {
-    @test.assert_eq(xs[i], sig[i].to_int64())
+test "LPC 预测右移为负（-1/-16）：按 RFC B.4 拒绝" {
+  for shift_field in [16, 31] {
+    let w = TestBW::new()
+    w.w(0, 1) // 无 wasted bits
+    w.w(0b100000, 6) // LPC 阶 1
+    w.w(0, 1) // wasted bits = 0
+    w.w(100, 16) // warm-up
+    w.w(3 - 1, 4) // 精度字段 2 → 精度 3
+    w.w(shift_field, 5) // 负值字段（16..31）
+    w.w(1, 3) // 系数 1
+    try {
+      let _ = tb_decode_subframe(w.bytes(), 4, 16)
+      abort("负预测右移应当报 BadSubframe")
+    } catch {
+      FlacError::BadSubframe(..) => ()
+      _ => abort("错误类型不对")
+    }
   }
 }
 
 ///|
-test "LPC 预测右移 -16（左移 16 位）" {
-  // shift 字段 16 → 规范值 -16；样本可超过位深（FLAC 允许预测溢出 bps）
-  let sig = [1, 131072]
-  let xs = tb_decode_subframe(tb_sub_lpc(sig, 16, 1, 3, [2], 16), 2, 16)
-  for i in 0..<2 {
-    @test.assert_eq(xs[i], sig[i].to_int64())
+test "LPC 预测右移 15（正边界）：可解码" {
+  // shift=15，系数 2（精度 3），样本恒为 2：pred = (2*2)>>15 = 0，残差 2
+  let w = TestBW::new()
+  w.w(0, 1)
+  w.w(0b100000, 6)
+  w.w(0, 1)
+  w.w(2, 16) // warm-up
+  w.w(3 - 1, 4)
+  w.w(15, 5) // shift 15
+  w.w(2, 3) // 系数 2
+  w.w(0, 2) // Rice
+  w.w(0, 4) // partition order 0
+  w.w(0, 4) // param 0
+  for _ in 0..<3 {
+    // 残差 2 → zigzag 4 → unary q=4（四个 0 + 1）
+    w.w(0, 4)
+    w.w(1, 1)
   }
-}
-
-///|
-test "LPC 预测右移 15（正边界）" {
-  // shift 字段 15 → 规范值 15；pred = acc >> 15
-  let sig = [32767, 2, 0, 0]
-  // 系数 [2], precision 3: pred(x1) = (2*32767) >> 15 = 1，残差 = 2-1 = 1
-  // pred(x2) = (2*2) >> 15 = 0, 残差 0
-  let xs = tb_decode_subframe(tb_sub_lpc(sig, 16, 1, 3, [2], 15), 4, 16)
+  let xs = tb_decode_subframe(w.bytes(), 4, 16)
+  @test.assert_eq(xs[0], 2L)
   for i in 0..<4 {
-    @test.assert_eq(xs[i], sig[i].to_int64())
+    @test.assert_eq(xs[i], 2L)
   }
 }

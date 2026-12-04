@@ -75,10 +75,16 @@ fn decode_subframe(
       )
     }
     let precision = precision_field + 1
-    // RFC 9639 Table 22：Prediction right shift 是 s(5)，范围 -16..15。
-    // 字段值为二补码：>= 16 表示负数（即预测左移）。
+    // RFC 9639 Table 22：Prediction right shift 是 s(5)，但 B.4 明确
+    // "the predictor right shift ... MUST NOT be negative"（C 里负位移是 UB）。
+    // 合法范围是 0..15；负值判为非法码流。
     let shift_field = br.read_bits64(5).to_int()
-    let shift = if shift_field >= 16 { shift_field - 32 } else { shift_field }
+    if shift_field >= 16 {
+      raise BadSubframe(
+        reason="LPC 预测右移为负（RFC 9639 B.4 禁止值）",
+      )
+    }
+    let shift = shift_field
     let coeffs = []
     for _ in 0..<order {
       coeffs.push(br.read_sample64(precision))
