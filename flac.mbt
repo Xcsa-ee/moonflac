@@ -253,7 +253,7 @@ pub fn repair_md5(data : Bytes) -> Bytes raise FlacError {
   let mut i = 0
   while i < data.length() {
     if i == md5_off {
-      out.write_bytes(digest)
+      out.write_bytesview(digest[:])
       i += 16
     } else {
       out.write_byte(data.unsafe_get(i))
