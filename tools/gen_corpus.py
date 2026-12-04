@@ -81,20 +81,37 @@ def crc16(data):
 
 
 def utf8num(n):
-    """帧号的 UTF-8 形变变长编码（1..7 字节）。"""
-    if n < 0x80:
-        return bytes([n])
-    for length in range(2, 8):
-        payload = 6 * (length - 1)
-        if n < (1 << payload):
-            lead = (0xFF << (8 - length)) & 0xFF
-            if 8 - length - 1:
-                lead |= n >> payload
+    """帧号的 UTF-8 形变变长编码，按 RFC 9639 §9.1.5 Table 18 的最短形式。
+
+    各长度的数值区间（RFC Table 18）：
+      1 字节  0x0        .. 0x7F
+      2 字节  0x80       .. 0x7FF
+      3 字节  0x800      .. 0xFFFF
+      4 字节  0x10000    .. 0x1FFFFF
+      5 字节  0x200000   .. 0x3FFFFFF
+      6 字节  0x4000000  .. 0x7FFFFFFF
+      7 字节  0x80000000 .. 0xFFFFFFFFF
+    """
+    BOUNDS = [
+        (1, 0x0, 0x7F),
+        (2, 0x80, 0x7FF),
+        (3, 0x800, 0xFFFF),
+        (4, 0x10000, 0x1FFFFF),
+        (5, 0x200000, 0x3FFFFFF),
+        (6, 0x4000000, 0x7FFFFFFF),
+        (7, 0x80000000, 0xFFFFFFFFF),
+    ]
+    for length, lo, hi in BOUNDS:
+        if lo <= n <= hi:
+            if length == 1:
+                return bytes([n])
+            # 首字节：length 个前导 1 + 0，随后是高位数据位
+            lead = ((0xFF << (8 - length)) & 0xFF) | (n >> (6 * (length - 1)))
             out = [lead]
             for i in range(length - 1, 0, -1):
                 out.append(0x80 | ((n >> (6 * (i - 1))) & 0x3F))
             return bytes(out)
-    raise ValueError(n)
+    raise ValueError(f"编号超出 36 位范围: {n}")
 
 
 def streaminfo(block_size, rate, channels, bps, total):
