@@ -91,6 +91,16 @@ fn read_coded_number(br : BitReader) -> Int64 raise FlacError {
     }
     value = (value << 6) | (b & 0x3F).to_int64()
   }
+  // RFC 9639 §9.1.5 要求按 RFC 3629 编码，即必须是最短形式。
+  // k 字节（k>=2）能表示的最小值是 2^(5k-4)；小于它即超长编码。
+  if k >= 2 {
+    let min_value = Int64::from_int(1) << (5 * k - 4)
+    if value < min_value {
+      raise BadFrameHeader(
+        reason="变长帧号超长编码（非最短形式）",
+      )
+    }
+  }
   value
 }
 
