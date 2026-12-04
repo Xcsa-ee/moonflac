@@ -47,11 +47,11 @@ MUTATIONS = [
         "不按 wasted bits 左移还原",
     ),
     (
-        "LPC 预测右移按 s(5)",
+        "LPC 预测右移为负必须拒绝",
         "subframe.mbt",
-        "let shift = if shift_field >= 16 { shift_field - 32 } else { shift_field }",
-        "let shift = shift_field",
-        "把 s(5) 当无符号处理，负位移丢失",
+        "    if shift_field >= 16 {",
+        "    if false {",
+        "把负预测右移放行（RFC 9639 B.4 禁止）",
     ),
     (
         "Rice unary 方向",
