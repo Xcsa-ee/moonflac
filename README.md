@@ -15,7 +15,7 @@
 
 - **元数据**：`fLaC` 魔数、STREAMINFO 全字段、元数据块链遍历（保留类型 7–126 按规范跳过，127 为禁用值并拒绝）；
 - **帧头**：帧同步、全部块长码（表码 + 8/16 位扩展，块长上限 65535；65536 按 RFC 9639 §9.1.6 拒绝）、全部采样率码（表码 + 12/13/14 扩展字段）、声道分配码、位深码（4–32 bps）、UTF-8 形变变长帧号/样本号（含可变块长）、CRC-8；
-- **子帧**：CONSTANT、VERBATIM、FIXED（阶 0–4）、LPC（阶 1–32，系数精度 1–15、预测右移按 s(5) 解释即 -16..15，负值为左移）；
+- **子帧**：CONSTANT、VERBATIM、FIXED（阶 0–4）、LPC（阶 1–32，系数精度 1–15、预测右移 0–15；负值按 RFC 9639 B.4 `MUST NOT be negative` 拒绝）；
 - **残差**：熵编码方法 0/1（Rice 4 位参数 / Rice2 5 位参数）、任意分区序、分区参数与数据交错、**参数转义**（15/31 → 5 位原码位宽）、wasted bits；
 - **声道去相关**：left/side、right/side、mid/side（side 位宽恒为 bps+1，含 32 bps 下的 33 位）；
 - **容错**：帧头级损坏向后扫描重同步；子帧/CRC-16 损坏返回结构化错误（绝不 panic）；`total_samples` 已知时输出精确截断、不足报错；
@@ -75,12 +75,51 @@ moon run cmd/main -- examples/sample.flac output.wav
 ```
 采样率: 44100 Hz, 声道: 1, 位深: 16, 样本: 2000
 已写入: output.wav
-解码失败: Xcsa-ee/moonflac.FlacError.BadCrc(kind="CRC-16", ...)
+解码失败: BadCrc(CRC-16: expected=4660, actual=22136)
 ```
+
+**退出码约定**（脚本化调用依赖）：
+
+| 码 | 含义 |
+|---|---|
+| `0` | 成功 |
+| `2` | 参数错误（缺参数、未知选项） |
+| `3` | 解码或修复失败（非 FLAC、CRC 不符、MD5 不符、截断等） |
+| `4` | 文件 I/O 错误（读不到输入、写不了输出） |
+
+```bash
+# 批量校验：任一文件损坏即整体失败
+for f in *.flac; do
+  moon run cmd/main -- "$f" /dev/null || echo "FAILED: $f"
+done
+```
+
+### 修复完整性记录（fix-md5）
+
+STREAMINFO 的 MD5 是唯一能发现「音频被静默损坏」的机制（帧 CRC 覆盖不到 PCM 值）。
+当该记录损坏或未设置时，用本命令重算并写回，音频与其它元数据字节保持不变：
+
+```bash
+moon run cmd/main -- fix-md5 broken.flac fixed.flac
+```
+
+修复后 `flac -t` 由 `ERROR, MD5 signature mismatch` 变为通过；
+若原文件 MD5 未设置（全零），则由 `WARNING, cannot check MD5 signature ... unset`
+变为可校验。文件长度不变，仅 STREAMINFO 的 16 字节 MD5 字段被重写。
 
 `examples/sample.flac` 是 44.1 kHz / 16 bit / 单声道 / 2000 样本的正弦波，由
 `tools/gen_corpus.py` 用 ffmpeg 从合成 PCM 编码而来，可随时重新生成（见「验证方法」）；
 完整语料（85 个文件，含 4–32 位深与 6 个负例）不随仓库分发。
+
+### 浏览器 / JS 互操作（base64 边界）
+
+`wasm-gc` 导出 `decode_flac_base64(flac_b64: String) -> String`，用 base64
+字符串跨越 JS 边界，避免直接操作线性内存。
+
+**契约**：成功返回 base64 编码的 PCM WAV；**任何失败（非 base64、非 FLAC、
+校验失败、截断）一律返回空字符串**。调用方以「空串 = 失败」判断，不携带
+具体错误类型——这是为了在 JS 边界只传字符串的取舍；需要精确错误码时请用
+库 API `decode()` 并处理 `FlacError`。
 
 ### 作为库使用
 
